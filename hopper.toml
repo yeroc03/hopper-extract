@@ -1,0 +1,15 @@
+# What hopper-extract says about itself: hopper reads consumes and [needs] docker
+# (contract.Processor); hopper-yard's form reads the rest (its manifest.py).
+about = "Opens every archive into a folder of its own name, beside where it was; everything else passes through unchanged"
+consumes = true                  # an archive opened is gone: its folder is new
+
+[needs]
+docker = true                    # unar runs in a tool container
+
+[[needs.variables]]
+name = "EXTRACT_IMAGE"
+about = "the tool image, default hopper-extract:1, built from the Dockerfile the first time it's missing"
+
+[[needs.variables]]
+name = "EXTRACT_ROUNDS"
+about = "how deep archives inside archives are opened, default 3"

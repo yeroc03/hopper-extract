@@ -1,0 +1,123 @@
+# hopper-extract
+
+A hopper processor: every archive becomes a folder of its own name, beside
+where it was, and everything else passes through unchanged.
+
+```
+Movie.2024/movie.part1.rar  movie.part2.rar  movie.nfo
+  ->  Movie.2024/movie/movie.mkv  Movie.2024/movie.nfo
+```
+
+A release without archives comes out exactly as it went in, so extract can
+sit in front of any lane: whatever comes off the seedbox, packed or not,
+reaches the next hopper as files.
+
+```
+process        the executable hopper runs: process INPUT OUTPUT (no arguments)
+Dockerfile     the tool image: unar and lsar (The Unarchiver), on Debian slim
+hopper.toml    what it says about itself: consumes = true, [needs] docker
+test.sh        stand-ins for hopper's variables, for running by hand
+_hopper.sh     the adapter (from hopper's template/; never edit it)
+```
+
+## What it does
+
+For each release (each top-level folder or file of the job):
+
+1. **Every archive is opened into a folder of its own name**, beside it:
+   `movie.tar.gz` becomes `movie/`. The name is the archive's, with its
+   archive and volume suffixes taken off, so a set is named once:
+   `movie.part1.rar`, `movie.7z.001` and `split.z01`/`split.zip` become
+   `movie/`, `movie/` and `split/`. If that name is taken, it's `movie (2)`.
+   Nothing is ever merged into a folder that's there.
+2. **A set of volumes is one archive.** `lsar` names a set's volumes
+   (`.part1.rar` ..., `.rar .r00` ..., `.z01` ... `.zip`, `.7z.001` ...), and
+   they're opened together, once.
+3. **Archives inside archives are opened too** (a zip of RARs), round by
+   round, up to `EXTRACT_ROUNDS`.
+4. **Everything else passes through**: moved to the output unchanged (a
+   rename, so hopper sees the same file placed).
+5. **All or nothing.** If any archive in a release can't be opened
+   (damaged, an incomplete set, a password), nothing of that release is
+   touched: it stays in the input, so hopper sets the whole release aside
+   together, with the reason. A release is never half in the library.
+
+An archive is a file whose **name** says so (`.rar .r00 .zip .z01 .7z .001
+.tar .tar.gz .tgz .gz .bz2 .xz .cab .arj .lzh`). Its contents don't decide:
+an `.epub`, `.cbz` or `.docx` is a zip inside and passes through whole, and
+so does an `.iso`, which is often a film.
+
+Opened archives are consumed (hopper records them so), and their folders
+are new.
+
+## Using it
+
+```yaml
+extract:
+  image: hopper:latest
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 30s
+  environment:
+    PUID: ${PUID}
+    PGID: ${PGID}
+    HOPPER_NAME: extract
+    HOPPER_INPUT: /volume2/movies/_download
+    HOPPER_OUTPUT: /volume2/movies/_extracted        # the next hopper's input
+    HOPPER_PROCESS: ${PROCESSORS}/extract.git@v1.0    # a tag you've tried
+  volumes:
+    - /var/run/docker.sock:/var/run/docker.sock
+    - /volume2/movies:/volume2/movies
+    - /volume1/docker/hopper/media/extract/data:/data
+```
+
+Or in hop, in front of FileBot:
+
+```
+@extract = extract
+#extract = (@extract)
+$download > #extract | #movies > $sorted
+```
+
+## Environment
+
+| Variable | Default | |
+|---|---|---|
+| `EXTRACT_IMAGE` | `hopper-extract:1` | The tool image. A name without a registry that isn't there yet is built from this repository's `Dockerfile` the first time a job needs it; a name with one (`gitea.home.lan/...`) is pulled. |
+| `EXTRACT_ROUNDS` | `3` | How deep archives inside archives are opened. |
+
+## Testing by hand
+
+Put two folders side by side, copy samples into the first, and run it,
+once over the whole folder, as hopper does:
+
+```bash
+mkdir -p /volume1/tmp/t/input /volume1/tmp/t/output
+cp -r ~/samples/* /volume1/tmp/t/input/
+sudo ./process /volume1/tmp/t/input /volume1/tmp/t/output
+```
+
+`output/` then holds what hopper would place; what's still in `input/` is
+what hopper would set aside, with the reasons in `/volume1/tmp/t/.reasons`.
+Copy the samples in again for each try: the processor moves them. The first
+run builds the tool image.
+
+Tried so far (with a stand-in for Docker): a `.tar.gz` beside an `.nfo`, a
+split zip, a release with no archives, an `.epub`, a zip holding a
+`.tar.gz`, a loose archive at the top, a damaged archive beside a good one,
+a split zip missing its first part, and a name already taken. Still to try
+on the NAS: RAR sets (old `.rar .r00` naming too), the tool image itself,
+and an archive with a password (it should fail, not wait for one).
+
+## Installing
+
+hopper fetches it. Keep it as `extract` in your Gitea's `hopper-processor`
+organization, and name it in `HOPPER_PROCESS` by its address, pinned to a
+tag you've tried:
+
+```yaml
+HOPPER_PROCESS: ${PROCESSORS}/extract.git@v1.0
+```
+
+To work on it, clone it somewhere on the NAS, mount that folder at its own
+path, and name the folder instead. Needs hopper 0.8.0 or later.

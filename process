@@ -1,0 +1,220 @@
+#!/bin/bash
+# hopper-extract: every archive opened into a folder of its own name.
+#
+#   HOPPER_PROCESS: ${PROCESSORS}/extract.git@v1.0
+#
+# hopper runs it as process INPUT OUTPUT (it takes no arguments). Every archive becomes a folder of its own name, beside where it was, and
+# everything else passes through unchanged:
+#
+#   Movie.2024/movie.part1.rar  movie.part2.rar  movie.nfo
+#   ->  Movie.2024/movie/movie.mkv  Movie.2024/movie.nfo
+#
+# So a release without archives comes out as it went in, and extract can sit
+# in front of any lane.
+#
+# - An archive is a file whose name says so (archive_name, below), opened
+#   with unar. Its name decides, not its contents: an .epub, .cbz or .docx is
+#   a zip inside, and passes through whole; so does an .iso (a film, often).
+# - A set of volumes (.part1.rar ..., .rar .r00 ..., .z01 ... .zip, .7z.001
+#   ...) is one archive: lsar names its volumes, and they become one folder.
+# - Archives inside what was extracted are opened too, up to EXTRACT_ROUNDS
+#   rounds.
+# - All or nothing, per release (each top-level folder or file in INPUT): if
+#   any archive in it can't be opened (damaged, incomplete, a password), the
+#   whole release stays in INPUT, so hopper sets it aside together, with the
+#   reason in .reasons. A release is never half in the library.
+#
+# The tool runs in a container (hopper's image has no unar): EXTRACT_IMAGE,
+# default hopper-extract:1, built from the Dockerfile beside this file the
+# first time it's missing.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=_hopper.sh
+source "$here/_hopper.sh" "$1" "$2"   # input, output, job, user, label, container, in_job
+shift 2
+
+image=${EXTRACT_IMAGE:-hopper-extract:1}
+rounds=${EXTRACT_ROUNDS:-3}
+
+# -- the tool --------------------------------------------------------------------------------
+
+# The tool image: built from the Dockerfile beside this file when it's a local
+# name that isn't there yet (a name with a registry in it is pulled by docker run).
+if ! docker image inspect "$image" >/dev/null 2>&1 && [[ $image != */* ]]; then
+    echo "extract: building $image" | tee "$job/.progress"
+    docker build -q -t "$image" "$here" >/dev/null
+fi
+
+tool() {                # tool COMMAND ARGS...: unar or lsar, in the tool container
+    docker run --rm --label "$label" --name "$container-extract" --user "$user" \
+        -v "$job:/scratch/job" "$image" "$@"
+}
+
+# -- names -----------------------------------------------------------------------------------
+
+# An archive's folder name, from its file name: the archive and volume
+# suffixes taken off. Prints nothing for a file that isn't an archive.
+archive_name() {
+    local name=$1 lower=${1,,}
+    local suffixes=(
+        '\.part[0-9]+\.rar' '\.(7z|zip|rar|tar)\.[0-9]{3}' '\.tar\.(gz|bz2|xz|zst|lz|lzma)'
+        '\.(rar|zip|7z|tar|tgz|tbz|tbz2|txz|gz|bz2|xz|lzma|cab|arj|lzh|lha)'
+        '\.r[0-9]{2}' '\.z[0-9]{2}' '\.[0-9]{3}'
+    )
+    local suffix
+    for suffix in "${suffixes[@]}"; do
+        if [[ $lower =~ ^(.+)${suffix}$ ]]; then
+            echo "${name:0:${#BASH_REMATCH[1]}}"
+            return
+        fi
+    done
+}
+
+# A folder name not yet taken in DIR, under INTO, INPUT or OUTPUT (where
+# something passing through could take it): NAME, else NAME (2), NAME (3) ...
+free_name() {
+    local into=$1 dir=$2 name=$3 try=$3 n=1
+    while [[ -e $into/$dir/$try || -e $input/$dir/$try || -e $output/$dir/$try ]]; do
+        n=$((n + 1))
+        try="$name ($n)"
+    done
+    echo "$try"
+}
+
+# The volumes of the set an archive belongs to, one path per line, beside it
+# (lsar names them; an archive of one volume is itself). Fails when lsar
+# can't open it: not an archive, or a middle volume.
+volumes_of() {
+    local file=$1 json
+    json=$(tool lsar -j "$(in_job "$file")") || return 1
+    python3 -c '
+import json, os, sys
+props = json.loads(sys.argv[1]).get("lsarProperties", {})
+for volume in props.get("XADVolumes") or [sys.argv[2]]:
+    print(os.path.join(os.path.dirname(sys.argv[2]), os.path.basename(volume)))
+' "$json" "$file"
+}
+
+reason() {              # reason ENTRY WHY: why every file of a release was left
+    local file
+    while IFS= read -r -d '' file; do
+        printf '%s\t%s\n' "${file#"$input"/}" "$2" >> "$job/.reasons"
+    done < <(find "$input/$1" -type f -print0 | sort -z)
+}
+
+# -- one release -----------------------------------------------------------------------------
+
+# Open every archive under ROOT/ENTRY (ENTRY empty: all of ROOT) into a
+# folder of its own name, at the same place under INTO. Prints the volumes it opened, one per line. Fails,
+# printing why, at the first archive it can't open.
+open_archives() {
+    local root=$1 entry=$2 into=$3
+    declare -A used=()
+    local file rel dir name folder volume volumes
+    while IFS= read -r -d '' file; do
+        [[ -n ${used[$file]:-} ]] && continue
+        name=$(archive_name "$(basename "$file")")
+        [[ -z $name ]] && continue
+        if ! volumes=$(volumes_of "$file"); then
+            # A middle volume is opened with its first, which may sort later
+            # (.r00 before .rar): anything still unopened is checked below.
+            continue
+        fi
+        rel=${file#"$root"/}
+        dir=$(dirname "$rel")
+        folder=$(free_name "$into" "$dir" "$name")
+        echo "extract: $rel" > "$job/.progress"
+        mkdir -p "$into/$dir/$folder"
+        if ! tool unar -q -D -o "$(in_job "$into/$dir/$folder")" "$(in_job "$file")" >&2; then
+            echo "$rel: couldn't be opened (damaged, incomplete, or a password)"
+            return 1
+        fi
+        while IFS= read -r volume; do
+            used[$volume]=1
+            echo "$volume"
+        done <<< "$volumes"
+    done < <(find "$root${entry:+/$entry}" -type f -print0 | sort -z)
+
+    # Anything named like an archive that no set took: lsar couldn't open it,
+    # or its first volume is missing.
+    while IFS= read -r -d '' file; do
+        [[ -n ${used[$file]:-} ]] && continue
+        [[ -z $(archive_name "$(basename "$file")") ]] && continue
+        echo "${file#"$root"/}: looks like an archive but couldn't be opened, or its first part is missing"
+        return 1
+    done < <(find "$root${entry:+/$entry}" -type f -print0 | sort -z)
+}
+
+delete_lines() {        # delete each path given, one per line
+    local path
+    while IFS= read -r path; do
+        if [[ -n $path ]]; then
+            rm -f -- "$path"
+        fi
+    done <<< "$1"
+}
+
+# One release: its archives opened into a scratch folder laid out like INPUT
+# (and the archives inside those, round by round, in place); only when all of
+# them opened are the volumes deleted from INPUT, the rest moved across, and
+# the new folders moved after it. On a failure nothing is touched: the whole
+# release stays in INPUT, with the reason.
+extract_release() {
+    local entry=$1 made opened extracted round=1
+    made=$(mktemp -d "$job/tmp/extract.XXXXXX")
+
+    if ! opened=$(open_archives "$input" "$entry" "$made" 2>"$made.err"); then
+        reason "$entry" "$(tail -n 1 <<< "$opened")"
+        rm -rf -- "$made" "$made.err"
+        return 0
+    fi
+
+    extracted=$opened
+    while [[ -n $extracted ]] && (( round < rounds )); do
+        round=$((round + 1))
+        if ! extracted=$(open_archives "$made" "" "$made" 2>"$made.err"); then
+            reason "$entry" "inside an archive: $(tail -n 1 <<< "$extracted")"
+            rm -rf -- "$made" "$made.err"
+            return 0
+        fi
+        delete_lines "$extracted"
+    done
+
+    delete_lines "$opened"
+    if [[ -e $input/$entry ]]; then
+        move_across "$input/$entry" "$output/$entry"
+    fi
+    move_across "$made" "$output"
+    rm -rf -- "$made" "$made.err"
+}
+
+# Move every file under FROM to the same place under TO (a rename: the same
+# job folder), then drop the folders it emptied. Never over something that's
+# there: that stops the job (exit 1, so hopper places nothing) rather than
+# lose a file.
+move_across() {
+    local from=$1 to=$2 file rel
+    if [[ -f $from ]]; then
+        mkdir -p "$(dirname "$to")"
+        mv -n -- "$from" "$to"
+        [[ ! -e $from ]] || { echo "extract: $to is already there" >&2; exit 1; }
+        return
+    fi
+    while IFS= read -r -d '' file; do
+        rel=${file#"$from"/}
+        mkdir -p "$(dirname "$to/$rel")"
+        mv -n -- "$file" "$to/$rel"
+        [[ ! -e $file ]] || { echo "extract: $to/$rel is already there" >&2; exit 1; }
+    done < <(find "$from" -type f -print0)
+    find "$from" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+    rmdir -- "$from" 2>/dev/null || true
+}
+
+# -- the job ---------------------------------------------------------------------------------
+
+mkdir -p "$job/tmp"
+cd "$input"
+for entry in *; do
+    [[ -e $entry ]] || continue
+    extract_release "$entry"
+done
