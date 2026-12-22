@@ -1,5 +1,5 @@
-# What hopper-extract says about itself: hopper reads consumes and [needs] docker
-# (contract.Processor); hopper-yard's form reads the rest (its manifest.py).
+# What hopper-extract says about itself: hopper reads consumes and [needs] docker, and
+# hopper-yard shows the rest as a form.
 about = "Opens every archive into a folder of its own name, beside where it was; everything else passes through unchanged"
 consumes = true                  # an archive opened is gone: its folder is new
 

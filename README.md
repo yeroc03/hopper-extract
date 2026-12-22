@@ -16,8 +16,8 @@ reaches the next hopper as files.
 process        the executable hopper runs: process INPUT OUTPUT (no arguments)
 Dockerfile     the tool image: unar and lsar (The Unarchiver), on Debian slim
 hopper.toml    what it says about itself: consumes = true, [needs] docker
-test.sh        stand-ins for hopper's variables, for running by hand
-_hopper.sh     the adapter (from hopper's template/; never edit it)
+test.py        its tests: python3 test.py
+_simulate.sh   plays hopper when you run process by hand (hopper-processor-template's, as it is)
 ```
 
 ## What it does
@@ -86,28 +86,34 @@ $download > #extract | #movies > $sorted
 | `EXTRACT_IMAGE` | `hopper-extract:1` | The tool image. A name without a registry that isn't there yet is built from this repository's `Dockerfile` the first time a job needs it; a name with one (`gitea.home.lan/...`) is pulled. |
 | `EXTRACT_ROUNDS` | `3` | How deep archives inside archives are opened. |
 
-## Testing by hand
+## By hand
 
-Put two folders side by side, copy samples into the first, and run it,
-once over the whole folder, as hopper does:
+Run it on a few samples before it goes into a hopper:
 
 ```bash
-mkdir -p /volume1/tmp/t/input /volume1/tmp/t/output
-cp -r ~/samples/* /volume1/tmp/t/input/
-sudo ./process /volume1/tmp/t/input /volume1/tmp/t/output
+sudo ./process ~/samples ~/out
 ```
 
-`output/` then holds what hopper would place; what's still in `input/` is
-what hopper would set aside, with the reasons in `/volume1/tmp/t/.reasons`.
-Copy the samples in again for each try: the processor moves them. The first
-run builds the tool image.
+The samples are copied, never changed: a folder of them, or one file. What it
+finishes ends up in the output folder, never over a file that's there, and you're
+told what became of each:
 
-Tried so far (with a stand-in for Docker): a `.tar.gz` beside an `.nfo`, a
-split zip, a release with no archives, an `.epub`, a zip holding a
-`.tar.gz`, a loose archive at the top, a damaged archive beside a good one,
-a split zip missing its first part, and a name already taken. Still to try
-on the NAS: RAR sets (old `.rar .r00` naming too), the tool image itself,
-and an archive with a password (it should fail, not wait for one).
+```
+== what hopper would do
+  placed      Movie.2024/movie/movie.mkv (made by process)
+  placed      Movie.2024/movie.nfo
+  consumed    Movie.2024/movie.part1.rar: process deleted it
+```
+
+It runs in a job folder like hopper's, `.hoppertest` beside `process`, which stays
+until the next run for you to look at. `sudo` is for Docker: `process` still runs as
+you, and the files are yours. The first run builds the tool image. Settings go after
+`sudo`: `sudo EXTRACT_ROUNDS=1 ./process ...`.
+
+`python3 test.py` runs its tests. They need `unar` (`apt install unar`), not Docker.
+
+Still to try on the NAS: RAR sets (old `.rar .r00` naming too), the tool image
+itself, and an archive with a password (it should fail, not wait for one).
 
 ## Installing
 

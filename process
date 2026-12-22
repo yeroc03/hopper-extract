@@ -3,7 +3,7 @@
 #
 #   HOPPER_PROCESS: ${PROCESSORS}/extract.git@v1.0
 #
-# hopper runs it as process INPUT OUTPUT (it takes no arguments). Every archive becomes a folder of its own name, beside where it was, and
+# Every archive becomes a folder of its own name, beside where it was, and
 # everything else passes through unchanged:
 #
 #   Movie.2024/movie.part1.rar  movie.part2.rar  movie.nfo
@@ -27,11 +27,15 @@
 # The tool runs in a container (hopper's image has no unar): EXTRACT_IMAGE,
 # default hopper-extract:1, built from the Dockerfile beside this file the
 # first time it's missing.
+#
+# hopper runs it as process INPUT OUTPUT (it takes no arguments).
+# By hand, on samples of your own (they're copied, never changed):
+#   sudo ./process SAMPLES OUTPUT
 set -euo pipefail
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source-path=SCRIPTDIR source=_hopper.sh
-source "$here/_hopper.sh" "$1" "$2"   # input, output, job, user, label, container, in_job
-shift 2
+# shellcheck source=/dev/null
+source "$(dirname "$0")/_simulate.sh"       # by hand it plays hopper; gives you each_file, notify
+input=$1
+output=$2
 
 image=${EXTRACT_IMAGE:-hopper-extract:1}
 rounds=${EXTRACT_ROUNDS:-3}
@@ -41,13 +45,14 @@ rounds=${EXTRACT_ROUNDS:-3}
 # The tool image: built from the Dockerfile beside this file when it's a local
 # name that isn't there yet (a name with a registry in it is pulled by docker run).
 if ! docker image inspect "$image" >/dev/null 2>&1 && [[ $image != */* ]]; then
-    echo "extract: building $image" | tee "$job/.progress"
-    docker build -q -t "$image" "$here" >/dev/null
+    echo "extract: building $image" | tee "$HOPPER_JOB_DIR/.progress"
+    docker build -q -t "$image" - < "$HOPPER_SCRIPT_DIR/Dockerfile" >/dev/null
 fi
 
 tool() {                # tool COMMAND ARGS...: unar or lsar, in the tool container
-    docker run --rm --label "$label" --name "$container-extract" --user "$user" \
-        -v "$job:/scratch/job" "$image" "$@"
+    docker run --rm --user "$HOPPER_USER" \
+        --name "$HOPPER_CONTAINER-extract" --label "$HOPPER_LABEL" \
+        -v "$HOPPER_JOB_DIR:$HOPPER_JOB_DIR" "$image" "$@"
 }
 
 # -- names -----------------------------------------------------------------------------------
@@ -86,7 +91,7 @@ free_name() {
 # can't open it: not an archive, or a middle volume.
 volumes_of() {
     local file=$1 json
-    json=$(tool lsar -j "$(in_job "$file")") || return 1
+    json=$(tool lsar -j "$file") || return 1
     python3 -c '
 import json, os, sys
 props = json.loads(sys.argv[1]).get("lsarProperties", {})
@@ -98,7 +103,7 @@ for volume in props.get("XADVolumes") or [sys.argv[2]]:
 reason() {              # reason ENTRY WHY: why every file of a release was left
     local file
     while IFS= read -r -d '' file; do
-        printf '%s\t%s\n' "${file#"$input"/}" "$2" >> "$job/.reasons"
+        printf '%s\t%s\n' "${file#"$input"/}" "$2" >> "$HOPPER_JOB_DIR/.reasons"
     done < <(find "$input/$1" -type f -print0 | sort -z)
 }
 
@@ -123,9 +128,9 @@ open_archives() {
         rel=${file#"$root"/}
         dir=$(dirname "$rel")
         folder=$(free_name "$into" "$dir" "$name")
-        echo "extract: $rel" > "$job/.progress"
+        echo "extract: $rel" > "$HOPPER_JOB_DIR/.progress"
         mkdir -p "$into/$dir/$folder"
-        if ! tool unar -q -D -o "$(in_job "$into/$dir/$folder")" "$(in_job "$file")" >&2; then
+        if ! tool unar -q -D -o "$into/$dir/$folder" "$file" >&2; then
             echo "$rel: couldn't be opened (damaged, incomplete, or a password)"
             return 1
         fi
@@ -161,7 +166,7 @@ delete_lines() {        # delete each path given, one per line
 # release stays in INPUT, with the reason.
 extract_release() {
     local entry=$1 made opened extracted round=1
-    made=$(mktemp -d "$job/tmp/extract.XXXXXX")
+    made=$(mktemp -d "$TMPDIR/extract.XXXXXX")
 
     if ! opened=$(open_archives "$input" "$entry" "$made" 2>"$made.err"); then
         reason "$entry" "$(tail -n 1 <<< "$opened")"
@@ -212,7 +217,6 @@ move_across() {
 
 # -- the job ---------------------------------------------------------------------------------
 
-mkdir -p "$job/tmp"
 cd "$input"
 for entry in *; do
     [[ -e $entry ]] || continue
